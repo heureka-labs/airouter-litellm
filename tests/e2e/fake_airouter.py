@@ -34,9 +34,19 @@ class Handler(BaseHTTPRequestHandler):
             pick = PICK if PICK in models else models[0]
             # shadow decision ids are recognizable in the reports that refer to them
             decision_id = ("shadow-" if shadow else "") + str(uuid.uuid4())
-            self._send(200, {"decision_id": decision_id, "predicted_savings": None, "candidates": [
+            answer = {"decision_id": decision_id, "predicted_savings": None, "candidates": [
                 {"model": pick, "effort": None if shadow else EFFORT, "quality": 1, "costs": 1, "latency": 1,
-                 "quality_score": 1, "costs_score": 1, "latency_score": 1, "score": 1}]})
+                 "quality_score": 1, "costs_score": 1, "latency_score": 1, "score": 1}]}
+            session = body.get("session")
+            if session is not None:  # a coding-agent session: a model decision at the start, else keep
+                current = session.get("current")
+                if current:
+                    answer = {"decision_id": None, "candidates": [current],
+                              "session": {"action": "keep", "reason": "same_prompt", **current}}
+                else:
+                    answer["session"] = {"action": "model", "reason": "session_start", "model": pick,
+                                         "effort": None if shadow else EFFORT}
+            self._send(200, answer)
         elif self.path == "/v1/usage-reports":
             print("REPORTS", json.dumps(body), flush=True)
             self._send(202, {"accepted": len(body["reports"]), "duplicate": 0, "rejected": []})

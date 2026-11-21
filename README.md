@@ -59,12 +59,12 @@ Install into the environment the proxy runs in, or into your own image based on 
 LiteLLM image:
 
 ```bash
-pip install "git+https://github.com/heureka-labs/airouter-litellm@v0.3.0"
+pip install "git+https://github.com/heureka-labs/airouter-litellm@v0.4.0"
 ```
 
 ```dockerfile
 FROM ghcr.io/berriai/litellm:<version>
-RUN pip install "git+https://github.com/heureka-labs/airouter-litellm@v0.3.0"
+RUN pip install "git+https://github.com/heureka-labs/airouter-litellm@v0.4.0"
 ```
 
 ## Configuration
@@ -206,6 +206,66 @@ requests wait for their outcome (entries expire after 15 minutes). Beyond that, 
 are not observed (no queueing), and a warning is logged at most once a minute. Each
 shadow selection may take up to 30 seconds.
 
+## Claude Code
+
+Claude Code keeps its conversation in Anthropic's prompt cache. A model change throws that
+cache away (the next request reads the whole history uncached); an effort change keeps it.
+So Claude Code traffic is not routed request by request but per session:
+
+- **Recognition.** A request is Claude Code's when its user agent starts with
+  `claude-cli/` or it carries Claude Code's gateway hint headers (`x-claude-code-*`). The
+  request format plays no part: an Anthropic-format request of any other client is a
+  normal request, without provider restriction. A Claude Code session considers only
+  Anthropic models (the AI Router's default for the harness `claude-code`).
+- **Hint headers needed.** Start Claude Code with `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1`.
+  Without them a request carries no session id; such requests are left unchanged and
+  not observed (logged once).
+- **One decision where it can change something.** The callback keeps a small memory per
+  session and per subagent in the `cache` LiteLLM hands to callbacks (shared between proxy
+  instances when the proxy is configured with Redis; kept 24 hours): the model and effort
+  in use, the last prompt id, the time of the last request, the last decision id, whether
+  the last request was a compaction, and the model Claude Code asked for first. The AI
+  Router is asked only at these points:
+
+  | Request | Decision |
+  | --- | --- |
+  | First request of a session | model and effort (only models close to the best on hard coding work) |
+  | New user prompt (new prompt id) | effort, on the session's model |
+  | First request of a subagent or workflow agent | the agent's own model and effort |
+  | First main request after a compaction | model and effort |
+  | Request after the prompt cache expired (5 minutes, or 1 hour when the request asks for it) | model and effort |
+  | Tool follow-up, later requests of an agent, fork, compaction request | no call: model and effort from the memory |
+  | Auxiliary request (session title, prompt suggestion, classifier) | no call, never changed |
+
+  Claude Code does not mark every first request after a compaction (not after a headless
+  `--resume`), so the callback also counts the next main request after a compaction
+  request as one.
+- **Routing.** When Claude Code calls a virtual model (for example
+  `ANTHROPIC_MODEL=claude-code-auto`), every request of the session gets the session's
+  model and effort, the tool follow-ups as well. The effort is set as `output_config.effort`
+  with adaptive thinking, replacing Claude Code's own; changing it keeps the cache on
+  Claude Opus, Sonnet and Haiku 5.5. A request with a thinking token budget or with
+  thinking disabled keeps its thinking settings.
+- **Shadow mode.** Requests to observed models are never changed. The full session context
+  goes to the AI Router as a shadow selection in the background, and the memory follows
+  the shadow decisions as it would follow real ones, so the pilot report shows what the
+  session would have run on.
+- **Usage.** Every call is reported under the session's (or agent's) last decision, with
+  the cache read and cache write tokens of the call.
+
+Claude Code settings (`~/.claude/settings.json`) for a proxy at `https://litellm.example.com`
+that authenticates with a LiteLLM key, while Claude Code keeps its own Anthropic login:
+
+```json
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "https://litellm.example.com",
+    "ANTHROPIC_CUSTOM_HEADERS": "x-litellm-api-key: Bearer sk-...",
+    "CLAUDE_CODE_GATEWAY_HINT_HEADERS": "1"
+  }
+}
+```
+
 ## What is sent to the AI Router
 
 - Per routed request: the text content of the messages (system, user, assistant and
@@ -217,6 +277,10 @@ shadow selection may take up to 30 seconds.
 - Per request observed in shadow mode: the same message text as for a routed request,
   the catalog name of the requested model, whether tools are present and `max_tokens`;
   after the call its usage as above plus the reasoning effort the client sent.
+- Per Claude Code request where a decision can change something: as for a routed or
+  observed request, plus the session context: session, agent and prompt ids, request
+  class, agent type, compaction flags, the age of the session's cache and its TTL, and the
+  model and effort the session runs on. Usage reports carry cache read and write tokens.
 - Nothing about requests to other models, and never provider keys.
 
 ## Verify
