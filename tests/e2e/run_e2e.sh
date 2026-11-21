@@ -64,6 +64,24 @@ check "shadow report carries the messages effort" "$reports" '^shadow gpt-5-mini
 check "shadow report without effort" "$reports" '^shadow gpt-5-mini None True'
 check "unmapped models logged" "$(cat "$LOG/proxy.log")" "'vertex-sonnet' has no AI Router catalog match"
 
+# Claude Code: hint headers reach the hook, the session memory lives in LiteLLM's cache
+CC=(-H "User-Agent: claude-cli/2.1.283 (external, sdk-cli)" -H "x-claude-code-session-id: e2e-session"
+    -H "x-claude-code-request-class: main" -H "x-claude-code-prompt-id: e2e-prompt")
+for i in 1 2; do
+  r=$(curl -s localhost:4011/v1/messages "${H[@]}" "${CC[@]}" -d '{"model":"airouter-auto","max_tokens":100,"messages":[{"role":"user","content":[{"type":"text","text":"claude code turn"}]}]}')
+  check "claude code request $i routed to the session model" "$r" 'BIG'
+done
+r=$(curl -s localhost:4011/v1/messages "${H[@]}" "${CC[@]}" -H "x-claude-code-session-id: e2e-observed" -d '{"model":"azure-mini-eu","max_tokens":100,"messages":[{"role":"user","content":"observed claude code"}]}')
+check "observed claude code request untouched" "$r" 'MINI'
+r=$(curl -s localhost:4011/v1/messages "${H[@]}" -H "x-claude-code-session-id: e2e-session" -H "x-claude-code-request-class: auxiliary" -d '{"model":"azure-mini-eu","max_tokens":100,"messages":[{"role":"user","content":"title please"}]}')
+check "auxiliary claude code request untouched" "$r" 'MINI'
+sleep 8
+check "claude code session asked once for two requests" "$(grep '^SELECT' "$LOG/airouter.log" | grep -c '"id": "e2e-session"')" '^1$'
+check "claude code select carries the session context" "$(grep '^SELECT' "$LOG/airouter.log" | grep '"id": "e2e-session"')" '"harness": "claude-code", "id": "e2e-session", "request_class": "main", "new_prompt": true'
+check "observed claude code request sent its session context" "$(grep '^SHADOW-SELECT' "$LOG/airouter.log" | grep -c '"id": "e2e-observed"')" '^1$'
+check "auxiliary request asked nothing" "$(grep -c 'title please' "$LOG/airouter.log")" '^0$'
+check "claude code follow-up reported under the session decision" "$(grep '^REPORTS' "$LOG/airouter.log" | tail -3 | grep -c '"model": "gpt-5.2"')" '^[1-9]'
+
 kill $FAKE; sleep 1
 r=$(curl -s localhost:4011/v1/chat/completions "${H[@]}" -d '{"model":"airouter-auto","messages":[{"role":"user","content":"hi"}]}')
 check "ai router down falls back to default" "$r" '"DEFAULT"'

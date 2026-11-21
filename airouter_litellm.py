@@ -24,6 +24,14 @@ and records its decision as a shadow decision, the request runs on the model the
 client asked for, and its usage is reported against that decision. The pilot report
 then compares what ran with what the AI Router would have chosen.
 
+Claude Code sessions (recognised by Claude Code's user agent or its gateway hint
+headers) are handled per session instead of per request: a session keeps its model
+for as long as its prompt cache lives, so the AI Router is asked only where a
+decision can change something (session start, new prompt, new agent, after a
+compaction, expired cache), and tool follow-ups reuse the session's model and effort
+from a small per-session memory in LiteLLM's cache. Auxiliary requests (session
+titles, prompt suggestions, classifiers) are never touched.
+
 Install: put this file next to the proxy's config.yaml (or ``pip install``) and add
 ``airouter_litellm.selection`` to ``litellm_settings.callbacks``. Configuration is
 read from environment variables, see README.md.
@@ -55,7 +63,7 @@ except ImportError:  # pragma: no cover - allows unit tests without litellm
             pass
 
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 logger = logging.getLogger("airouter_litellm")
 if os.environ.get("AIROUTER_LOG_LEVEL"):
@@ -78,6 +86,21 @@ CHAT_CALL_TYPES = frozenset({"completion", "acompletion"})
 ANTHROPIC_CALL_TYPES = frozenset({"anthropic_messages", "aanthropic_messages"})
 RESPONSES_CALL_TYPES = frozenset({"responses", "aresponses"})
 SUPPORTED_CALL_TYPES = CHAT_CALL_TYPES | ANTHROPIC_CALL_TYPES | RESPONSES_CALL_TYPES
+
+# Claude Code: the user agent it sends on every request (``claude-cli/2.1.283 (external, sdk-cli)``, measured
+# 2026-11-21) and the gateway hint headers it adds with CLAUDE_CODE_GATEWAY_HINT_HEADERS=1.
+CLAUDE_CODE_USER_AGENT = re.compile(r"^claude-cli/")
+CLAUDE_CODE_HINT_PREFIX = "x-claude-code-"
+CLAUDE_CODE_HARNESS = "claude-code"
+REQUEST_CLASSES = frozenset({"main", "subagent", "workflow", "compaction", "auxiliary"})
+COMPACTION_TRIGGERS = frozenset({"auto", "manual", "reactive"})
+AGENT_CLASSES = frozenset({"subagent", "workflow"})
+# Anthropic's prompt cache lives 5 minutes unless a request asks for the 1 hour TTL (cache_control.ttl "1h").
+DEFAULT_CACHE_TTL_S = 300.0
+LONG_CACHE_TTL_S = 3600.0
+# How long the per-session memory is kept after a session's last request. A session idle that long has lost its
+# prompt cache anyway, so a forgotten session simply starts over with a model decision.
+SESSION_MEMORY_TTL_S = 86_400
 
 
 # --------------------------------------------------------------------------- config
@@ -227,6 +250,105 @@ def _max_tokens(data: dict[str, Any]) -> int | None:
         if isinstance(value, int) and value > 0:
             return value
     return None
+
+
+def request_headers(data: dict[str, Any]) -> dict[str, str]:
+    """The client's HTTP headers as LiteLLM's proxy hands them to the hook, names in lower case."""
+    request = data.get("proxy_server_request")
+    headers = request.get("headers") if isinstance(request, dict) else None
+    if not isinstance(headers, dict):
+        return {}
+    return {str(name).lower(): str(value) for name, value in headers.items()}
+
+
+@dataclass(frozen=True)
+class SessionRequest:
+    """What a Claude Code request says about where it stands in its session (gateway hint headers)."""
+
+    harness: str
+    session_id: str | None = None
+    request_class: str = "main"
+    agent_id: str | None = None
+    parent_agent_id: str | None = None
+    agent_type: str | None = None
+    prompt_id: str | None = None
+    compaction: str | None = None
+    context_compacted: str | None = None
+
+    @property
+    def is_agent(self) -> bool:
+        """A subagent, workflow agent or fork: it has a memory of its own, keyed by its agent id."""
+        return bool(self.agent_id) and (self.request_class in AGENT_CLASSES or self.agent_type == "fork")
+
+    @property
+    def is_compaction(self) -> bool:
+        return self.request_class == "compaction" or self.compaction is not None
+
+
+def claude_code_request(data: dict[str, Any]) -> SessionRequest | None:
+    """The session view of a Claude Code request, None for any other client.
+
+    Claude Code is recognised by its user agent or by any of its hint headers, never by the
+    request format: an Anthropic-format request of another client is a request like any other.
+    """
+    headers = request_headers(data)
+    hints = {name[len(CLAUDE_CODE_HINT_PREFIX):]: value for name, value in headers.items()
+             if name.startswith(CLAUDE_CODE_HINT_PREFIX) and value}
+    if not hints and not CLAUDE_CODE_USER_AGENT.match(headers.get("user-agent", "")):
+        return None
+    request_class = hints.get("request-class", "main")
+    compaction = hints.get("compaction")
+    compacted = hints.get("context-compacted")
+    return SessionRequest(
+        harness=CLAUDE_CODE_HARNESS,
+        session_id=hints.get("session-id"),
+        request_class=request_class if request_class in REQUEST_CLASSES else "main",
+        agent_id=hints.get("agent-id"),
+        parent_agent_id=hints.get("parent-agent-id"),
+        agent_type=hints.get("agent-type"),
+        prompt_id=hints.get("prompt-id"),
+        compaction=compaction if compaction in COMPACTION_TRIGGERS else None,
+        context_compacted=compacted if compacted in COMPACTION_TRIGGERS else None,
+    )
+
+
+def cache_ttl_seconds(data: dict[str, Any]) -> float:
+    """The prompt cache lifetime a request asks for: 1 hour when any cache breakpoint says ``ttl: "1h"``."""
+
+    def long_ttl(value: Any) -> bool:
+        if isinstance(value, dict):
+            control = value.get("cache_control")
+            if isinstance(control, dict) and control.get("ttl") == "1h":
+                return True
+            return any(long_ttl(v) for k, v in value.items() if k in ("content", "system", "messages", "tools"))
+        if isinstance(value, list):
+            return any(long_ttl(v) for v in value)
+        return False
+
+    return LONG_CACHE_TTL_S if long_ttl({k: data.get(k) for k in ("system", "messages", "tools")}) else DEFAULT_CACHE_TTL_S
+
+
+def usage_cache_tokens(payload: dict[str, Any]) -> dict[str, int]:
+    """Cache read and write tokens of a call (both part of its input tokens), from LiteLLM's usage object."""
+    metadata = payload.get("metadata")
+    usage = metadata.get("usage_object") if isinstance(metadata, dict) else None
+    if not isinstance(usage, dict):
+        return {}
+    details = usage.get("prompt_tokens_details") if isinstance(usage.get("prompt_tokens_details"), dict) else {}
+    read = usage.get("cache_read_input_tokens")
+    if not isinstance(read, int):
+        read = details.get("cached_tokens")
+    written = usage.get("cache_creation_input_tokens")
+    if not isinstance(written, int):
+        written = details.get("cache_write_tokens")
+    if not isinstance(written, int):
+        written = details.get("cache_creation_tokens")
+    out: dict[str, int] = {}
+    if isinstance(read, int) and read >= 0:
+        out["cache_read_input_tokens"] = read
+    if isinstance(written, int) and written >= 0:
+        out["cache_creation_input_tokens"] = written
+    return out
 
 
 # -------------------------------------------------------------------- model mapping
@@ -401,6 +523,86 @@ def find_virtual_models(deployments: list[dict[str, Any]], settings: Settings) -
     return found
 
 
+# ------------------------------------------------------------------- session memory
+
+# entries of the process-local stand-in when LiteLLM hands the hook no cache
+LOCAL_SESSION_LIMIT = 10_000
+
+
+class SessionMemory:
+    """The per-session and per-agent memory of coding-agent sessions.
+
+    Lives in the ``cache`` LiteLLM hands to the pre-call hook (a DualCache: in memory, plus
+    Redis when the proxy has one, so several proxy instances share it); without one, a
+    process-local dict stands in. An entry holds the model and effort the session (or agent)
+    runs on, its last prompt id, the wall-clock time of its last request, its last decision id,
+    whether its last request was a compaction, and the model the client asked for first.
+    """
+
+    def __init__(self, cache: Any, local: dict[str, tuple[float, dict[str, Any]]]):
+        usable = hasattr(cache, "async_get_cache") and hasattr(cache, "async_set_cache")
+        self._cache = cache if usable else None
+        self._local = local
+
+    @staticmethod
+    def key(session_id: str, agent_id: str | None = None) -> str:
+        return f"airouter:session:{session_id}" + (f":agent:{agent_id}" if agent_id else "")
+
+    async def get(self, key: str) -> dict[str, Any]:
+        if self._cache is not None:
+            value = await self._cache.async_get_cache(key)
+            if isinstance(value, str):
+                try:
+                    value = json.loads(value)
+                except ValueError:
+                    value = None
+            return dict(value) if isinstance(value, dict) else {}
+        entry = self._local.get(key)
+        if entry is None or time.monotonic() - entry[0] > SESSION_MEMORY_TTL_S:
+            return {}
+        return dict(entry[1])
+
+    async def set(self, key: str, value: dict[str, Any]) -> None:
+        if self._cache is not None:
+            await self._cache.async_set_cache(key, dict(value), ttl=SESSION_MEMORY_TTL_S)
+            return
+        if key not in self._local and len(self._local) >= LOCAL_SESSION_LIMIT:
+            del self._local[min(self._local, key=lambda k: self._local[k][0])]
+        self._local[key] = (time.monotonic(), dict(value))
+
+
+@dataclass(frozen=True)
+class SessionStep:
+    """How a session request is handled: ``ask`` the AI Router, or answer locally with ``action`` and ``reason``
+    (the AI Router's own rule for that request, see its docs/select-api.md)."""
+
+    ask: bool
+    action: str = "keep"
+    reason: str = ""
+
+
+def session_step(request: SessionRequest, current: dict[str, Any] | None, new_prompt: bool,
+                 context_compacted: str | None, expired: bool) -> SessionStep:
+    """Whether a decision of the AI Router can change something for this request.
+
+    Mirrors the AI Router's session rules: the model is chosen at the start of a session or
+    agent, after a compaction and after the cache expired, the effort on a new prompt; every
+    other request keeps what the session (or agent) runs on, without a call. Auxiliary
+    requests are left untouched.
+    """
+    if request.request_class == "auxiliary":
+        return SessionStep(ask=False, action="untouched", reason="auxiliary")
+    if request.is_compaction:
+        return SessionStep(ask=current is None, reason="compaction")
+    if request.agent_type == "fork":
+        return SessionStep(ask=current is None, reason="fork")
+    if request.request_class in AGENT_CLASSES:
+        return SessionStep(ask=current is None, reason="agent_continues")
+    if current is None or context_compacted or expired or new_prompt:
+        return SessionStep(ask=True)
+    return SessionStep(ask=False, reason="same_prompt")
+
+
 # ------------------------------------------------------------------------ callback
 
 
@@ -434,6 +636,8 @@ class AiRouterSelection(CustomLogger):
         self._observations: dict[str, Observation] = {}
         self._shadow_in_flight = 0
         self._shadow_skip_logged_at: float | None = None
+        self._local_sessions: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._session_tasks: dict[str, "asyncio.Task[str | None]"] = {}
 
     # -- infrastructure
 
@@ -574,6 +778,26 @@ class AiRouterSelection(CustomLogger):
     async def async_pre_call_hook(self, user_api_key_dict: Any, cache: Any, data: dict, call_type: Any) -> dict:
         call_type = str(getattr(call_type, "value", call_type))
         try:
+            session_request = claude_code_request(data)
+        except Exception as exc:
+            logger.warning("airouter: request not classified: %r", exc)
+            session_request = None
+        if session_request is not None:
+            # One budget as below; in shadow mode only the session memory is awaited, never the AI Router.
+            try:
+                return await asyncio.wait_for(
+                    self._session(user_api_key_dict, cache, data, call_type, session_request),
+                    timeout=self.settings.select_timeout_s,
+                )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "airouter: session request skipped: no decision within %.0f ms",
+                    self.settings.select_timeout_s * 1000,
+                )
+            except Exception as exc:
+                logger.warning("airouter: session request skipped: %r", exc)
+            return data
+        try:
             self._observe(data, call_type)  # never awaits: an observed request does not wait for the AI Router
         except Exception as exc:
             logger.warning("airouter: shadow observation skipped: %r", exc)
@@ -659,6 +883,288 @@ class AiRouterSelection(CustomLogger):
         )
         return data
 
+    # -- coding-agent sessions
+
+    async def _session(self, user_api_key_dict: Any, cache: Any, data: dict, call_type: str,
+                       request: SessionRequest) -> dict:
+        """A request of a coding-agent session: routed on a virtual model, observed in shadow mode.
+
+        The memory says where the session stands; the AI Router is asked only when its decision
+        can change something (``session_step``). Routing applies the session's model and effort
+        to every request of the session, so tool follow-ups stay on the cached model.
+        """
+        settings = self.settings
+        group = data.get("model")
+        if not isinstance(group, str) or call_type not in SUPPORTED_CALL_TYPES or not settings.api_key:
+            return data
+        llm_router = self._proxy_router()
+        virtual = self.virtual_models(llm_router).get(group)
+        routed = virtual is not None and virtual.error is None
+        if not routed and not self._is_observed(group, llm_router):
+            return data
+        if not request.session_id:
+            self._warn_once(
+                "airouter: Claude Code requests without x-claude-code-session-id are left unchanged and not observed; "
+                "set CLAUDE_CODE_GATEWAY_HINT_HEADERS=1 in Claude Code's environment",
+            )
+            return data
+        mapping = await self.mapping(llm_router)
+        if routed:
+            groups = await self._allowed_groups(self._candidate_groups(virtual, mapping), user_api_key_dict,
+                                                llm_router)
+            if not groups:
+                return data
+            requested_model = self._default_catalog_model(virtual)
+        else:
+            groups = []
+            requested_model = mapping.to_catalog.get(group)
+            if requested_model is None:
+                self._warn_once("airouter: model group %r has no AI Router catalog match and is not observed", group)
+                return data
+
+        memory = SessionMemory(cache, self._local_sessions)
+        main_key = SessionMemory.key(request.session_id)
+        main = await memory.get(main_key)
+        state_key = SessionMemory.key(request.session_id, request.agent_id) if request.is_agent else main_key
+        state = main if state_key == main_key else await memory.get(state_key)
+        # forks and compaction requests read the session's cache: they run on the session's model
+        session_level = request.is_compaction or request.agent_type == "fork"
+        current = self._current(main if session_level else state)
+
+        now = time.time()
+        ttl = cache_ttl_seconds(data)
+        age = now - state["last_at"] if isinstance(state.get("last_at"), (int, float)) else None
+        is_main = not request.is_agent and not request.is_compaction and request.request_class == "main"
+        new_prompt = bool(request.prompt_id) and request.prompt_id != state.get("prompt_id")
+        # Claude Code does not always send x-claude-code-context-compacted (not after a headless --resume,
+        # measured 2026-11-21): the first main request after a compaction request counts as compacted too.
+        compacted = request.context_compacted or (main.get("compacted") if is_main else None)
+        expired = age is not None and age > ttl
+        step = session_step(request, current, new_prompt, compacted, expired)
+
+        effort = request_effort(data, call_type)
+        if step.action == "untouched":
+            self._log_session(request, step.action, step.reason, None, shadow=not routed, asked=False)
+            return data
+
+        context: dict[str, Any] = {"harness": request.harness, "id": request.session_id,
+                                   "request_class": request.request_class, "new_prompt": new_prompt,
+                                   "cache_ttl_seconds": ttl}
+        for name in ("agent_id", "parent_agent_id", "agent_type", "prompt_id", "compaction"):
+            if getattr(request, name):
+                context[name] = getattr(request, name)
+        if compacted and is_main:
+            context["context_compacted"] = compacted
+        if age is not None:
+            context["cache_age_seconds"] = round(max(age, 0.0), 3)
+        if current is not None:
+            context["current"] = current
+
+        # what the memory keeps whatever the decision
+        state.update(last_at=now)
+        state.setdefault("requested_model", requested_model)
+        if request.prompt_id and not request.is_compaction:
+            state["prompt_id"] = request.prompt_id
+        if request.is_compaction:
+            state["compacted"] = request.compaction or "auto"
+        elif is_main:
+            state.pop("compacted", None)
+        if session_level and current is not None and state_key != main_key:
+            state.update(model=current["model"], effort=current.get("effort"))
+
+        if routed:
+            return await self._route_session(data, call_type, request, step, context, state, state_key, memory,
+                                             virtual, mapping, groups, requested_model)
+        await self._observe_session(data, call_type, request, step, context, state, state_key, memory,
+                                    requested_model, effort)
+        return data
+
+    @staticmethod
+    def _current(state: dict[str, Any]) -> dict[str, Any] | None:
+        model = state.get("model")
+        if not isinstance(model, str) or not model:
+            return None
+        return {"model": model, "effort": state.get("effort")}
+
+    def _session_body(self, data: dict, context: dict[str, Any]) -> dict[str, Any]:
+        body: dict[str, Any] = {"messages": selection_messages(data), "tools": bool(data.get("tools")),
+                                "session": context}
+        max_tokens = _max_tokens(data)
+        if max_tokens:
+            body["max_tokens"] = max_tokens
+        return body
+
+    async def _route_session(self, data: dict, call_type: str, request: SessionRequest, step: SessionStep,
+                             context: dict[str, Any], state: dict[str, Any], state_key: str, memory: SessionMemory,
+                             virtual: VirtualModel, mapping: Mapping, groups: list[str],
+                             requested_model: str | None) -> dict:
+        current = context.get("current")
+        action, reason = step.action, step.reason
+        if step.ask:
+            body = self._session_body(data, context)
+            if not body["messages"]:
+                return data
+            body["models"] = [mapping.to_catalog[g] for g in groups]
+            if virtual.weighting is not None:
+                body["weighting"] = dict(virtual.weighting)
+            if requested_model in body["models"]:
+                body["model"] = requested_model
+            response = await self._http().post("/v1/select", json=body, timeout=None)  # bounded by wait_for
+            response.raise_for_status()
+            decision = response.json()
+            answer = decision.get("session") if isinstance(decision.get("session"), dict) else {}
+            action, reason = answer.get("action", "keep"), answer.get("reason", "")
+            if isinstance(answer.get("model"), str) and answer["model"]:
+                current = {"model": answer["model"], "effort": answer.get("effort")}
+            if isinstance(decision.get("decision_id"), str) and decision["decision_id"]:
+                state["decision_id"] = decision["decision_id"]
+        target = mapping.to_local.get(current["model"]) if current else None
+        if target is None or target not in groups:
+            # nothing applicable: the request stays on the virtual model's default, the memory learns nothing
+            await memory.set(state_key, state)
+            self._log_session(request, action, reason or "not_applicable", None, shadow=False, asked=step.ask)
+            return data
+        state.update(model=current["model"], effort=current.get("effort"))
+        data["model"] = target
+        self._set_effort(data, call_type, current.get("effort"))
+        metadata_key = "metadata" if call_type in CHAT_CALL_TYPES else "litellm_metadata"
+        metadata = data.setdefault(metadata_key, {})
+        if isinstance(metadata, dict):
+            metadata[METADATA_VIRTUAL_MODEL] = virtual.name
+            if state.get("decision_id"):
+                # tool follow-ups and other kept requests report under the session's last decision
+                metadata[METADATA_DECISION_ID] = state["decision_id"]
+                metadata[METADATA_MODEL] = current["model"]
+                metadata[METADATA_EFFORT] = request_effort(data, call_type)
+        await memory.set(state_key, state)
+        self._log_session(request, action, reason, current, shadow=False, asked=step.ask)
+        return data
+
+    async def _observe_session(self, data: dict, call_type: str, request: SessionRequest, step: SessionStep,
+                               context: dict[str, Any], state: dict[str, Any], state_key: str,
+                               memory: SessionMemory, requested_model: str, effort: str | None) -> None:
+        """Shadow mode for a session request: nothing on the request changes. Where a decision can change
+        something, the full session context is sent as a shadow selection in the background; the memory then
+        follows the shadow decisions, as it would follow real ones."""
+        settings = self.settings
+        call_id = data.get("litellm_call_id")
+        now = time.time()
+        pending = self._session_tasks.get(state_key)
+        task: "asyncio.Future[str | None] | None" = None
+        waiting = step.ask and context.get("current") is None and (
+            (pending is not None and not pending.done())
+            or (isinstance(state.get("pending_at"), (int, float))
+                and now - state["pending_at"] < settings.shadow_select_timeout_s))
+        if waiting:
+            # The session's (or agent's) first decision is still on its way, here or on another proxy instance:
+            # this request is a follow-up of it and shares it instead of asking again.
+            await memory.set(state_key, state)
+            self._log_session(request, "keep", "decision_pending", None, shadow=True, asked=False)
+            task = pending if pending is not None and not pending.done() else None
+        elif step.ask:
+            body = self._session_body(data, context)
+            if not body["messages"]:
+                await memory.set(state_key, state)
+                return
+            body.update(shadow=True, model=requested_model)
+            if self._shadow_in_flight >= settings.shadow_max_concurrent:
+                self._shadow_at_capacity(time.monotonic())
+                await memory.set(state_key, state)
+                return
+            state["pending_at"] = now
+            await memory.set(state_key, state)
+            self._shadow_in_flight += 1
+            task = asyncio.get_running_loop().create_task(
+                self._session_shadow_select(request, body, state_key, memory))
+            task.add_done_callback(self._shadow_select_done)
+            self._session_tasks[state_key] = task
+            task.add_done_callback(lambda done, key=state_key: self._forget_session_task(key, done))
+        else:
+            await memory.set(state_key, state)
+            self._log_session(request, step.action, step.reason, context.get("current"), shadow=True, asked=False)
+            if pending is not None and not pending.done():
+                task = pending
+            elif isinstance(state.get("decision_id"), str):
+                task = asyncio.get_running_loop().create_future()
+                task.set_result(state["decision_id"])
+        if task is None or not isinstance(call_id, str):
+            return
+        self._evict_observations(time.monotonic())
+        if len(self._observations) >= settings.shadow_pending_limit:
+            self._shadow_at_capacity(time.monotonic())
+            return
+        self._observations[call_id] = Observation(task=task, effort=effort, created_at=time.monotonic())
+
+    async def _session_shadow_select(self, request: SessionRequest, body: dict[str, Any], state_key: str,
+                                     memory: SessionMemory) -> str | None:
+        """Send a session's shadow selection and let the memory follow its decision. Returns the decision id the
+        request's usage is reported under (for a kept request: the session's last one)."""
+        response = await self._http().post("/v1/select", json=body, timeout=self.settings.shadow_select_timeout_s)
+        response.raise_for_status()
+        decision = response.json()
+        answer = decision.get("session") if isinstance(decision.get("session"), dict) else {}
+        state = await memory.get(state_key)
+        if isinstance(answer.get("model"), str) and answer["model"]:
+            state.update(model=answer["model"], effort=answer.get("effort"))
+        if isinstance(decision.get("decision_id"), str) and decision["decision_id"]:
+            state["decision_id"] = decision["decision_id"]
+        state.pop("pending_at", None)
+        await memory.set(state_key, state)
+        self._log_session(request, answer.get("action", "?"), answer.get("reason", ""), self._current(state),
+                          shadow=True, asked=True)
+        decision_id = state.get("decision_id")
+        return decision_id if isinstance(decision_id, str) else None
+
+    def _forget_session_task(self, key: str, task: "asyncio.Task[str | None]") -> None:
+        if self._session_tasks.get(key) is task:
+            del self._session_tasks[key]
+
+    @staticmethod
+    def _log_session(request: SessionRequest, action: str, reason: str, current: dict[str, Any] | None, *,
+                     shadow: bool, asked: bool) -> None:
+        kind = request.request_class + (f"/{request.agent_type}" if request.agent_type else "")
+        on = f"{current['model']}/{current.get('effort')}" if current else "-"
+        logger.info(
+            "airouter: %s session %s %s: %s (%s) -> %s%s%s",
+            request.harness, (request.session_id or "")[:8], kind, action, reason, on,
+            " [shadow]" if shadow else "", "" if asked else " [no call]",
+        )
+
+    @staticmethod
+    def _set_effort(data: dict, call_type: str, effort: Any) -> None:
+        """Set a session's effort, replacing the client's own.
+
+        On the Anthropic route this is the top-level ``output_config.effort`` with adaptive
+        thinking: changing it keeps the prompt cache on Claude Opus, Sonnet and Haiku 5.5
+        (measured 2026-11-21, the same as a per-message effort), and LiteLLM translates it for
+        other providers. A client's thinking block with a token budget, or thinking disabled,
+        is left alone.
+        """
+        if not isinstance(effort, str):
+            return
+        if call_type in RESPONSES_CALL_TYPES:
+            reasoning = data.get("reasoning")
+            if isinstance(reasoning, dict):
+                reasoning["effort"] = effort
+            elif reasoning is None:
+                data["reasoning"] = {"effort": effort}
+        elif call_type in ANTHROPIC_CALL_TYPES:
+            thinking = data.get("thinking")
+            if thinking is not None and not (isinstance(thinking, dict) and thinking.get("type") == "adaptive"):
+                return
+            output_config = data.get("output_config")
+            if output_config is not None and not isinstance(output_config, dict):
+                return
+            if thinking is None:
+                data["thinking"] = {"type": "adaptive"}
+            if output_config is None:
+                data["output_config"] = {"effort": effort}
+            else:
+                output_config["effort"] = effort
+            data.pop("reasoning_effort", None)
+        elif call_type in CHAT_CALL_TYPES:
+            data["reasoning_effort"] = effort
+
     def _default_catalog_model(self, virtual: VirtualModel) -> str | None:
         """Catalog name of the model a virtual model points at, if it is in the catalog."""
         for identity in virtual.default_identities:
@@ -735,13 +1241,7 @@ class AiRouterSelection(CustomLogger):
             self._shadow_in_flight >= settings.shadow_max_concurrent
             or len(self._observations) >= settings.shadow_pending_limit
         ):
-            if self._shadow_skip_logged_at is None or now - self._shadow_skip_logged_at >= 60.0:
-                self._shadow_skip_logged_at = now
-                logger.warning(
-                    "airouter: shadow mode at capacity (%d selections in flight, %d pending), "
-                    "requests are not observed until it drains",
-                    self._shadow_in_flight, len(self._observations),
-                )
+            self._shadow_at_capacity(now)
             return
         body: dict[str, Any] = {"messages": messages, "tools": bool(data.get("tools")), "shadow": True}
         max_tokens = _max_tokens(data)
@@ -751,6 +1251,15 @@ class AiRouterSelection(CustomLogger):
         task = asyncio.get_running_loop().create_task(self._shadow_select(group, body, llm_router))
         task.add_done_callback(self._shadow_select_done)
         self._observations[call_id] = Observation(task=task, effort=request_effort(data, call_type), created_at=now)
+
+    def _shadow_at_capacity(self, now: float) -> None:
+        if self._shadow_skip_logged_at is None or now - self._shadow_skip_logged_at >= 60.0:
+            self._shadow_skip_logged_at = now
+            logger.warning(
+                "airouter: shadow mode at capacity (%d selections in flight, %d pending), "
+                "requests are not observed until it drains",
+                self._shadow_in_flight, len(self._observations),
+            )
 
     def _shadow_select_done(self, task: "asyncio.Task[str | None]") -> None:
         self._shadow_in_flight -= 1
@@ -855,6 +1364,7 @@ class AiRouterSelection(CustomLogger):
             "input_tokens": int(payload.get("prompt_tokens") or 0),
             "output_tokens": int(payload.get("completion_tokens") or 0),
             "latency_ms": int(float(payload.get("response_time") or 0) * 1000),
+            **usage_cache_tokens(payload),
         }
 
     def _enqueue(self, report: dict[str, Any]) -> None:
