@@ -59,12 +59,12 @@ Install into the environment the proxy runs in, or into your own image based on 
 LiteLLM image:
 
 ```bash
-pip install "git+https://github.com/heureka-labs/airouter-litellm@v0.4.0"
+pip install "git+https://github.com/heureka-labs/airouter-litellm@v0.4.1"
 ```
 
 ```dockerfile
 FROM ghcr.io/berriai/litellm:<version>
-RUN pip install "git+https://github.com/heureka-labs/airouter-litellm@v0.4.0"
+RUN pip install "git+https://github.com/heureka-labs/airouter-litellm@v0.4.1"
 ```
 
 ## Configuration

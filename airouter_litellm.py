@@ -63,7 +63,7 @@ except ImportError:  # pragma: no cover - allows unit tests without litellm
             pass
 
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 logger = logging.getLogger("airouter_litellm")
 if os.environ.get("AIROUTER_LOG_LEVEL"):
@@ -95,6 +95,8 @@ CLAUDE_CODE_HARNESS = "claude-code"
 REQUEST_CLASSES = frozenset({"main", "subagent", "workflow", "compaction", "auxiliary"})
 COMPACTION_TRIGGERS = frozenset({"auto", "manual", "reactive"})
 AGENT_CLASSES = frozenset({"subagent", "workflow"})
+# share of AIROUTER_SELECT_TIMEOUT_MS a session request waits for the AI Router's answer; the rest is for the memory
+SESSION_ASK_SHARE = 0.8
 # Anthropic's prompt cache lives 5 minutes unless a request asks for the 1 hour TTL (cache_control.ttl "1h").
 DEFAULT_CACHE_TTL_S = 300.0
 LONG_CACHE_TTL_S = 3600.0
@@ -1009,9 +1011,20 @@ class AiRouterSelection(CustomLogger):
                 body["weighting"] = dict(virtual.weighting)
             if requested_model in body["models"]:
                 body["model"] = requested_model
-            response = await self._http().post("/v1/select", json=body, timeout=None)  # bounded by wait_for
-            response.raise_for_status()
-            decision = response.json()
+            try:
+                # inside the hook's budget, so that a late answer still leaves time to keep the session's model
+                response = await asyncio.wait_for(self._http().post("/v1/select", json=body, timeout=None),
+                                                  timeout=self.settings.select_timeout_s * SESSION_ASK_SHARE)
+                response.raise_for_status()
+                decision = response.json()
+            except Exception as exc:
+                if current is None:
+                    raise
+                # A session that already runs on a model stays on it: falling back to the virtual model's default
+                # would change the model mid-session and throw its prompt cache away.
+                logger.warning("airouter: no session decision (%r), keeping %s/%s", exc, current["model"],
+                               current.get("effort"))
+                decision = {"session": {"action": "keep", "reason": "router_unavailable"}}
             answer = decision.get("session") if isinstance(decision.get("session"), dict) else {}
             action, reason = answer.get("action", "keep"), answer.get("reason", "")
             if isinstance(answer.get("model"), str) and answer["model"]:

@@ -374,6 +374,21 @@ async def test_routed_session_falls_back_to_the_default_when_the_router_fails(mo
     assert data["model"] == "claude-code-auto" and data["output_config"] == {"effort": "high"}
 
 
+async def test_routed_session_keeps_its_model_when_the_router_fails_mid_session(monkeypatch):
+    cb, fake = make(monkeypatch, shadow="")
+    cache = FakeCache()
+    first = cc(model="claude-code-auto")
+    await cb.async_pre_call_hook(MASTER, cache, first, "anthropic_messages")
+    assert first["model"] == "claude-opus-5-5"
+    handler = fake.handler
+    fake.handler = lambda request: httpx.Response(503) if request.url.path == "/v1/select" else handler(request)
+    monkeypatch.setattr(cb, "_http", lambda: httpx.AsyncClient(base_url="https://airouter.test",
+                                                                transport=httpx.MockTransport(fake.handler)))
+    prompt = cc(model="claude-code-auto", call_id="c-2", prompt="p-2")
+    await cb.async_pre_call_hook(MASTER, cache, prompt, "anthropic_messages")
+    assert prompt["model"] == "claude-opus-5-5" and prompt["output_config"] == {"effort": "high"}
+
+
 # -- usage reports
 
 
